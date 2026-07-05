@@ -1,7 +1,7 @@
 {
   "name": "envora",
   "private": true,
-  "version": "0.1.12",
+  "version": "0.1.13",
   "author": "SIMON FENG <simoon.feng@gmail.com>",
   "type": "module",
   "scripts": {
