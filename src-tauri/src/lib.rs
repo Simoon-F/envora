@@ -135,6 +135,10 @@ pub fn run() {
             use tauri::menu::{MenuBuilder, MenuItemBuilder};
             use tauri::tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
+            let tray_icon = tauri::image::Image::from_bytes(
+                include_bytes!("../icons/tray-icon.png"),
+            )?;
+
             let show_item = MenuItemBuilder::with_id("show", "Show Envora").build(app)?;
             let separator = tauri::menu::PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
@@ -146,7 +150,8 @@ pub fn run() {
                 .build()?;
 
             let _tray = TrayIconBuilder::new()
-                .icon(app.default_window_icon().unwrap().clone())
+                .icon(tray_icon)
+                .icon_as_template(true)
                 .tooltip("Envora")
                 .menu(&menu)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
