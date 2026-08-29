@@ -131,6 +131,37 @@ fn node_tool_path(install_dir: &Path, tool: &str) -> PathBuf {
     install_dir.join("bin").join(node_tool_file_name(tool))
 }
 
+fn windows_command_launcher(target: &Path) -> String {
+    let target = target.to_string_lossy().replace('%', "%%");
+    format!(
+        "@echo off\r\nsetlocal DisableDelayedExpansion\r\ncall \"{target}\" %*\r\nexit /b %errorlevel%\r\n"
+    )
+}
+
+fn create_node_tool_link(source: &Path, link: &Path, tool: &str) -> Result<(), AppError> {
+    #[cfg(target_os = "windows")]
+    {
+        if tool == "node" {
+            return PlatformOps::create_link(source, link);
+        }
+
+        // npm.cmd, npx.cmd, and corepack.cmd resolve their JavaScript entry points
+        // relative to %~dp0. A hard link in Envora's shared bin directory changes
+        // that directory and makes them look for a non-existent bin/node_modules.
+        if link.exists() {
+            std::fs::remove_file(link)?;
+        }
+        std::fs::write(link, windows_command_launcher(source))?;
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = tool;
+        PlatformOps::create_link(source, link)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct NodeRelease {
     version: String,
@@ -430,7 +461,7 @@ impl RuntimeProvider for NodeProvider {
             let src = node_tool_path(&install_dir, tool);
             if src.exists() {
                 let link = self.bin_dir.join(node_tool_file_name(tool));
-                PlatformOps::create_link(&src, &link)?;
+                create_node_tool_link(&src, &link, tool)?;
             }
         }
 
@@ -467,4 +498,27 @@ fn dir_size(path: &PathBuf) -> u64 {
         }
     }
     size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_launcher_delegates_to_original_command_directory() {
+        let target = Path::new(r"C:\Users\SIMON\.envora\runtimes\node\22.23.2\corepack.cmd");
+
+        let launcher = windows_command_launcher(target);
+
+        assert!(launcher.contains(&format!("call \"{}\" %*", target.display())));
+        assert!(launcher.contains("setlocal DisableDelayedExpansion"));
+        assert!(launcher.ends_with("exit /b %errorlevel%\r\n"));
+    }
+
+    #[test]
+    fn windows_launcher_escapes_percent_signs_in_target_path() {
+        let launcher = windows_command_launcher(Path::new(r"C:\Users\100%\corepack.cmd"));
+
+        assert!(launcher.contains(r#"call "C:\Users\100%%\corepack.cmd" %*"#));
+    }
 }

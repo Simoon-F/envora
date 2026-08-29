@@ -890,6 +890,10 @@ async fn node_command_context(
     let default_node_version = provider.get_default()?.ok_or_else(|| {
         AppError::DependencyMissing("请先安装并设置默认 Node.js 版本".to_string())
     })?;
+    // Refresh Windows command launchers before running Corepack. Older Envora
+    // versions created hard-linked .cmd files whose %~dp0 pointed at the shared
+    // bin directory instead of the selected Node.js installation.
+    provider.switch_default(&default_node_version)?;
     let node_bin_dir = node_install_bin_dir(&settings.runtime_dir, &default_node_version);
     let corepack_path = find_tool_path(&settings.bin_dir, Some(&node_bin_dir), "corepack")
         .ok_or_else(|| AppError::DependencyMissing("corepack command not found".to_string()))?;
