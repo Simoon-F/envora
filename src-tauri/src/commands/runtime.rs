@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
 
@@ -390,9 +393,12 @@ pub async fn get_node_package_manager_status(
         .into_iter()
         .map(|tool| {
             let path = find_tool_path(&bin_dir, node_bin_dir.as_deref(), tool);
-            let version = path
-                .as_ref()
-                .and_then(|path| command_version(path, &env_path, Some(&status_cwd)).ok());
+            let version = if should_probe_node_tool_version(tool) {
+                path.as_ref()
+                    .and_then(|path| command_version(path, &env_path, Some(&status_cwd)).ok())
+            } else {
+                None
+            };
 
             NodeToolStatus {
                 name: tool.to_string(),
@@ -1241,7 +1247,9 @@ fn run_command_with_timeout_and_env(
     extra_env: &[(&str, &str)],
 ) -> Result<CommandOutput, AppError> {
     let mut cmd = Command::new(command);
-    cmd.args(args).env("PATH", env_path);
+    cmd.args(args)
+        .env("PATH", env_path)
+        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0");
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
@@ -1249,7 +1257,11 @@ fn run_command_with_timeout_and_env(
         cmd.current_dir(cwd);
     }
 
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
     let mut child = cmd
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
@@ -1278,6 +1290,13 @@ fn run_command_with_timeout_and_env(
 
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn should_probe_node_tool_version(tool: &str) -> bool {
+    // Corepack package-manager proxies may download a configured version and
+    // prompt for confirmation even for `--version`. Status checks must remain
+    // read-only and non-interactive; shim existence is enough for Yarn/pnpm.
+    !matches!(tool, "yarn" | "pnpm")
 }
 
 fn dir_size(path: &PathBuf) -> u64 {
@@ -1358,4 +1377,19 @@ fn read_project_package_manager(
         raw: raw.to_string(),
         package_json_path,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_probe_node_tool_version;
+
+    #[test]
+    fn package_manager_status_does_not_execute_corepack_proxies() {
+        assert!(!should_probe_node_tool_version("yarn"));
+        assert!(!should_probe_node_tool_version("pnpm"));
+        assert!(should_probe_node_tool_version("node"));
+        assert!(should_probe_node_tool_version("npm"));
+        assert!(should_probe_node_tool_version("npx"));
+        assert!(should_probe_node_tool_version("corepack"));
+    }
 }

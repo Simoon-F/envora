@@ -370,14 +370,15 @@ const NodePackageManagersTab = () => {
 
 const ToolStatusRow = ({ tool, label, note }: { tool?: NodeToolStatus; label: string; note: string }) => {
   const { t } = useTranslation();
+  const statusLabel = tool?.version || (tool?.available ? t('Common', 'Ready') : t('Common', 'NotReady'));
   return (
     <div className="flex min-h-16 items-center justify-between gap-3 rounded-lg border border-border bg-card p-3">
       <div className="min-w-0">
         <div className="font-medium">{label}</div>
         <div className="truncate text-xs text-muted-foreground">{note}</div>
       </div>
-      <Badge variant={tool?.version ? 'success' : 'outline'} className="shrink-0 font-mono">
-        {tool?.version || t('Common', 'NotReady')}
+      <Badge variant={tool?.available ? 'success' : 'outline'} className="shrink-0 font-mono">
+        {statusLabel}
       </Badge>
     </div>
   );
@@ -399,4 +400,3 @@ export const NodeDetail = ({ version }: { version: string }) => {
 
   return <DetailTabs tabs={tabs} value={activeTab} onValueChange={setActiveTab} />;
 };
-
