@@ -93,22 +93,17 @@ macOS PHP 包至少应包含：
 
 如果 Composer 报 `requires ext-gd * -> it is missing from your system`，优先修复 `envora-runtime-packages` 的 GitHub Actions 构建配置，并重新发布带 GD 的 PHP 包。
 
-## 发布后更新主仓库
+## 发布后验证
 
-发布完成后，编辑 [src-tauri/src/runtime/php.rs](../src-tauri/src/runtime/php.rs)，在 `PHP_VERSIONS` 中添加新版本：
+Envora 通过 GitHub Releases API 自动读取 `envora-runtime-packages` 的 PHP 版本，无需修改主仓库中的版本列表。
 
-```rust
-const PHP_VERSIONS: &[&str] = &["8.4.8", "8.4.1", "8.3.14", "8.2.26", "8.1.31"];
-//                              ^^^^^^^ 新版本放在最前面
-```
+- 仅识别 `php-{major}.{minor}.{patch}` 格式的正式发布，忽略草稿和预发布。
+- 自动读取分页，按版本号从高到低排列。
+- macOS 仅展示包含当前架构安装包的版本，并使用资产的实际下载 URL 和大小。
+- Windows 和其他平台使用同一份远端版本列表，下载源仍分别为 Windows PHP 官方归档和 php.net。
+- 安装前重新核对远端版本及安装包；API 请求失败时返回错误，不退回固定版本列表。
 
-然后在主仓库中验证：
-
-```bash
-pnpm build
-cd src-tauri
-cargo check
-```
+发布后重新进入 PHP 版本页面，确认新版本可见并完成一次安装验证即可。已安装的版本仍从本地记录读取。
 
 ## 文件位置对照
 

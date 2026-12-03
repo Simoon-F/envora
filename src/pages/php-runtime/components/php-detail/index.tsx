@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import { Switch } from '@/components/ui/switch';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import {
   Tooltip,
   TooltipContent,
@@ -56,7 +57,7 @@ interface PeclInfo { name: string; description: string; installed: boolean; }
 const VersionsTab = () => {
   const { t } = useTranslation();
   const { data: installed, isLoading, mutate } = useInstalledVersions('php');
-  const { data: available, mutate: mutateAvailable } = useAvailableVersions('php');
+  const { data: available, error: availableError, isLoading: availableLoading, isValidating: availableRefreshing, mutate: mutateAvailable } = useAvailableVersions('php');
   const { data: defaultVersion, mutate: mutateDefault } = useDefaultVersion('php');
   const { mutate: startInstall } = useStartRuntimeInstall();
   const { mutate: uninstallVersion } = useUninstallVersion();
@@ -140,7 +141,18 @@ const VersionsTab = () => {
       )}
 
       <div>
-        <h4 className="mb-2 text-sm font-medium">{t('RuntimeDetail', 'AvailableVersions')}</h4>
+        <div className="mb-2 flex items-center justify-between">
+          <h4 className="text-sm font-medium">{t('RuntimeDetail', 'AvailableVersions')}</h4>
+          <Button variant="ghost" size="sm" disabled={availableRefreshing} onClick={() => void mutateAvailable()}>
+            {t('Common', 'Refresh')}
+          </Button>
+        </div>
+        {availableLoading && <p className="text-sm text-muted-foreground">{t('Common', 'Loading')}</p>}
+        {availableError && (
+          <p role="alert" className="mb-2 text-sm text-danger">
+            {t('Common', 'ErrorPrefix', { message: String(availableError) })}
+          </p>
+        )}
         <div className="space-y-1.5">
           {installable.map((v: VersionInfo) => (
             <InstallableVersionRow
@@ -151,7 +163,7 @@ const VersionsTab = () => {
               onInstall={() => handleInstall(v.version)}
             />
           ))}
-          {installable.length === 0 && (
+          {!availableLoading && !availableError && installable.length === 0 && (
             <p className="text-sm text-muted-foreground">{t('RuntimeDetail', 'AllAvailableInstalled')}</p>
           )}
         </div>

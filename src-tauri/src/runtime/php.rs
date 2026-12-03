@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::Deserialize;
 
 use super::provider::*;
 use crate::core::platform::PlatformOps;
@@ -9,14 +11,113 @@ use crate::core::AppError;
 use crate::download::extractor::ArchiveExtractor;
 use crate::download::manager::DownloadManager;
 
-/// GitHub Releases base URL for pre-compiled runtime packages.
-/// Runtime assets live in the dedicated envora-runtime-packages repository.
-/// Release tag: php-{version}, file: php-{version}-macos-{arch}.tar.gz
-const PHP_RELEASES_BASE: &str =
-    "https://github.com/Simoon-F/envora-runtime-packages/releases/download";
+/// PHP versions are discovered from the dedicated runtime package repository.
+const PHP_RELEASES_API: &str =
+    "https://api.github.com/repos/Simoon-F/envora-runtime-packages/releases";
+#[cfg(target_os = "windows")]
 const PHP_WINDOWS_RELEASES_BASE: &str = "https://windows.php.net/downloads/releases/archives";
 
-const PHP_VERSIONS: &[&str] = &["8.4.1", "8.3.14", "8.2.26", "8.1.31"];
+#[derive(Debug, Deserialize)]
+struct PhpReleaseResponse {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<PhpReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PhpReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+}
+
+#[derive(Debug)]
+struct PhpRelease {
+    version: String,
+    download_url: String,
+    size: Option<u64>,
+}
+
+// Accept only stable x.y.z tags; also keeps version-derived paths safe.
+fn php_version_key(version: &str) -> Option<[u32; 3]> {
+    let parts: Vec<_> = version.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut key = [0; 3];
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        key[index] = part.parse().ok()?;
+    }
+    Some(key)
+}
+
+fn select_php_releases(releases: Vec<PhpReleaseResponse>) -> Vec<PhpRelease> {
+    let mut selected: Vec<_> = releases
+        .into_iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .filter_map(|release| {
+            let version = release.tag_name.strip_prefix("php-")?;
+            php_version_key(version)?;
+            #[cfg(target_os = "macos")]
+            {
+                let asset = release
+                    .assets
+                    .iter()
+                    .find(|asset| asset.name == php_archive_name(version))?;
+                Some(PhpRelease {
+                    version: version.to_string(),
+                    download_url: asset.browser_download_url.clone(),
+                    size: Some(asset.size),
+                })
+            }
+            // Keep the existing official download sources on other platforms.
+            #[cfg(not(target_os = "macos"))]
+            {
+                Some(PhpRelease {
+                    version: version.to_string(),
+                    download_url: php_download_url(version),
+                    size: None,
+                })
+            }
+        })
+        .collect();
+    selected.sort_by_key(|release| std::cmp::Reverse(php_version_key(&release.version)));
+    selected.dedup_by(|a, b| a.version == b.version);
+    selected
+}
+
+async fn fetch_php_releases() -> Result<Vec<PhpRelease>, AppError> {
+    fetch_php_releases_from(PHP_RELEASES_API).await
+}
+
+async fn fetch_php_releases_from(api_url: &str) -> Result<Vec<PhpRelease>, AppError> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("envora/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let mut releases = Vec::new();
+    let mut page = 1;
+    loop {
+        let response = client
+            .get(format!("{api_url}?per_page=100&page={page}"))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await?
+            .error_for_status()?;
+        let batch: Vec<PhpReleaseResponse> = serde_json::from_str(&response.text().await?)?;
+        let done = batch.len() < 100;
+        releases.extend(batch);
+        if done {
+            break;
+        }
+        page += 1;
+    }
+    Ok(select_php_releases(releases))
+}
 
 /// Detect macOS architecture for pre-compiled package selection
 fn macos_arch() -> &'static str {
@@ -32,17 +133,6 @@ fn macos_arch() -> &'static str {
     {
         "x86_64" // fallback
     }
-}
-
-/// Build the download URL for a pre-compiled PHP package
-#[cfg(target_os = "macos")]
-fn php_download_url(version: &str) -> String {
-    format!(
-        "{base}/php-{version}/php-{version}-macos-{arch}.tar.gz",
-        base = PHP_RELEASES_BASE,
-        version = version,
-        arch = macos_arch(),
-    )
 }
 
 #[cfg(target_os = "windows")]
@@ -440,17 +530,18 @@ impl RuntimeProvider for PhpProvider {
         let installed = self.list_installed()?;
         let default = self.get_default()?;
 
-        Ok(PHP_VERSIONS
-            .iter()
-            .map(|version| {
-                let is_installed = installed.iter().any(|v| v.version == *version);
+        Ok(fetch_php_releases()
+            .await?
+            .into_iter()
+            .map(|release| {
+                let is_installed = installed.iter().any(|v| v.version == release.version);
                 VersionInfo {
-                    version: version.to_string(),
-                    download_url: Some(php_download_url(version)),
-                    size: None,
+                    version: release.version.clone(),
+                    download_url: Some(release.download_url),
+                    size: release.size,
                     sha256: None,
                     is_installed,
-                    is_default: default.as_deref() == Some(*version),
+                    is_default: default.as_deref() == Some(release.version.as_str()),
                 }
             })
             .collect())
@@ -469,13 +560,15 @@ impl RuntimeProvider for PhpProvider {
         version: &str,
         mut on_progress: Option<ProgressCallback>,
     ) -> Result<RuntimeVersion, AppError> {
-        // Validate version exists
-        if !PHP_VERSIONS.contains(&version) {
-            return Err(AppError::VersionNotFound {
+        // Resolve the actual release before changing any existing installation.
+        let release = fetch_php_releases()
+            .await?
+            .into_iter()
+            .find(|release| release.version == version)
+            .ok_or_else(|| AppError::VersionNotFound {
                 runtime: "php".to_string(),
                 version: version.to_string(),
-            });
-        }
+            })?;
 
         let install_dir = self.version_dir(version);
 
@@ -486,7 +579,7 @@ impl RuntimeProvider for PhpProvider {
         std::fs::create_dir_all(&install_dir)?;
 
         // Download pre-compiled package with real-time progress
-        let url = php_download_url(version);
+        let url = release.download_url;
 
         let download_dir = self.php_dir().join(".downloads");
         std::fs::create_dir_all(&download_dir)?;
@@ -495,7 +588,7 @@ impl RuntimeProvider for PhpProvider {
         // Share the progress callback with the download manager via Arc
         let cb_arc = on_progress.take().map(Arc::new);
         if let Some(ref cb) = cb_arc {
-            cb(0.0, format!("Downloading PHP {} (23 MB)...", version));
+            cb(0.0, format!("Downloading PHP {}...", version));
         }
 
         let download_cb: Option<crate::download::manager::ProgressCallback> =
@@ -694,4 +787,122 @@ fn dir_size(path: &PathBuf) -> u64 {
         }
     }
     size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(version: &str) -> PhpReleaseResponse {
+        PhpReleaseResponse {
+            tag_name: format!("php-{version}"),
+            draft: false,
+            prerelease: false,
+            assets: vec![PhpReleaseAsset {
+                name: php_archive_name(version),
+                browser_download_url: format!("https://example.com/{version}/package.tar.gz"),
+                size: 1234,
+            }],
+        }
+    }
+
+    #[test]
+    fn filters_unstable_and_invalid_tags_and_sorts_numerically() {
+        let mut draft = release("8.5.0");
+        draft.draft = true;
+        let mut prerelease = release("8.6.0");
+        prerelease.prerelease = true;
+        let mut other_runtime = release("8.7.0");
+        other_runtime.tag_name = "nginx-8.7.0".into();
+        let selected = select_php_releases(vec![
+            release("8.4.9"),
+            release("8.4.27"),
+            release("8.4.10"),
+            release("8.4.27"),
+            draft,
+            prerelease,
+            other_runtime,
+            release("8.5.0RC1"),
+            release("../../tmp"),
+            release("8.4"),
+        ]);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|r| r.version.as_str())
+                .collect::<Vec<_>>(),
+            vec!["8.4.27", "8.4.10", "8.4.9"]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn requires_exact_architecture_asset_and_uses_its_metadata() {
+        let mut missing = release("8.4.28");
+        missing.assets.clear();
+        let mut wrong_arch = release("8.4.29");
+        wrong_arch.assets[0].name = "php-8.4.29-macos-other.tar.gz".into();
+        let mut checksum_only = release("8.4.30");
+        checksum_only.assets[0].name.push_str(".sha256");
+        let selected =
+            select_php_releases(vec![missing, wrong_arch, checksum_only, release("8.4.27")]);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected[0].download_url,
+            "https://example.com/8.4.27/package.tar.gz"
+        );
+        assert_eq!(selected[0].size, Some(1234));
+    }
+
+    #[tokio::test]
+    async fn reads_all_pages_even_when_first_page_has_no_php_releases() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for page in 1..=2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap();
+                assert!(String::from_utf8_lossy(&request[..read])
+                    .contains(&format!("per_page=100&page={page}")));
+                let entry = if page == 1 {
+                    serde_json::json!({"tag_name": "nginx-1.0.0", "draft": false,
+                                       "prerelease": false, "assets": []})
+                } else {
+                    serde_json::json!({"tag_name": "php-8.4.27", "draft": false,
+                        "prerelease": false, "assets": [{"name": php_archive_name("8.4.27"),
+                        "browser_download_url": "https://example.com/php.tar.gz", "size": 1234}]})
+                };
+                let body =
+                    serde_json::to_string(&vec![entry; if page == 1 { 100 } else { 1 }]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let releases = fetch_php_releases_from(&api_url).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].version, "8.4.27");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires access to GitHub Releases API"]
+    async fn fetches_live_github_releases() {
+        let releases = fetch_php_releases().await.unwrap();
+        assert!(!releases.is_empty());
+        for release in releases {
+            assert!(php_version_key(&release.version).is_some());
+            assert!(release.download_url.starts_with("https://"));
+            println!("{} {}", release.version, release.download_url);
+        }
+    }
 }
